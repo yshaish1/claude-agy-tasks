@@ -1,0 +1,544 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Step, Timing, TurnSummary } from '../types'
+
+// ---------- state ----------
+
+const times = atom({ plugin: 'agy-tasks', key: 'times' } as const, {} as Record<string, Timing>)
+const now = atom({ plugin: 'agy-tasks', key: 'now' } as const, 0)
+const turns = atom({ plugin: 'agy-tasks', key: 'turns' } as const, [] as TurnSummary[])
+const steps = atom({ plugin: 'agy-tasks', key: 'steps' } as const, [] as Step[])
+
+const STEP_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite'])
+const STATUS = (v: unknown): Step['status'] =>
+  v === 'in_progress' || v === 'completed' ? v : 'pending'
+
+// ---------- classification ----------
+
+type Call = {
+  tool_use_id?: string
+  tool: string
+  input: unknown
+  isRunning: boolean
+  isErrored: boolean
+  isInterrupted: boolean
+  output?: unknown
+}
+
+type Kind = 'files' | 'search' | 'commands' | 'fetch' | 'edits' | 'agents' | 'mcp' | 'other'
+
+const PAST: Record<Kind, string> = {
+  files: 'Explored', search: 'Explored', commands: 'Ran', fetch: 'Fetched',
+  edits: 'Edited', agents: 'Delegated', mcp: 'Used', other: 'Used',
+}
+const NOW: Record<Kind, string> = {
+  files: 'Reading', search: 'Searching', commands: 'Running', fetch: 'Fetching',
+  edits: 'Editing', agents: 'Delegating', mcp: 'Using', other: 'Using',
+}
+const NOUN: Record<Kind, [string, string]> = {
+  files: ['file', 'files'], search: ['search', 'searches'], commands: ['command', 'commands'],
+  fetch: ['page', 'pages'], edits: ['file', 'files'], agents: ['agent', 'agents'],
+  mcp: ['call', 'calls'], other: ['tool', 'tools'],
+}
+// The verb's color, by kind.
+const HUE: Record<Kind, string> = {
+  files: 'warning', search: 'warning', commands: 'success', fetch: 'suggestion',
+  edits: 'claude', agents: 'permission', mcp: 'suggestion', other: 'suggestion',
+}
+
+// Rows drawn as one compact line; their result block is hidden (errors still show).
+const HIDE_RESULT = new Set(['Bash', 'Read', 'Glob', 'Grep', 'LS', 'WebSearch', 'WebFetch'])
+const COMPACT_ROW = new Set([...HIDE_RESULT, 'Edit', 'Write', 'NotebookEdit', 'Agent', 'Task'])
+for (const t of ['TaskCreate', 'TaskUpdate', 'TodoWrite']) HIDE_RESULT.add(t)
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+const obj = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+const field = (v: unknown, key: string): string => str(obj(v)[key])
+const base = (p: string): string => {
+  const parts = p.split('/').filter(Boolean)
+  return parts.length > 1 ? parts.slice(-2).join('/') : p
+}
+const clip = (s: string, n = 40): string => {
+  const one = s.replace(/\s+/g, ' ').trim()
+  return one.length > n ? one.slice(0, n - 3) + '...' : one
+}
+
+const isMcp = (tool: string): boolean => tool.startsWith('mcp__')
+// mcp__claude_ai_Gmail__search_threads → ["Gmail", "search_threads"]
+function mcpParts(tool: string): [string, string] {
+  const rest = tool.slice(5)
+  const at = rest.indexOf('__')
+  const server = at < 0 ? rest : rest.slice(0, at)
+  const name = at < 0 ? '' : rest.slice(at + 2)
+  const pretty = server.replace(/^claude_ai_/, '').replace(/^plugin_[^_]+_/, '').replace(/[_-]+/g, ' ').trim()
+  return [pretty.charAt(0).toUpperCase() + pretty.slice(1), name]
+}
+
+function classify(c: Call): { kind: Kind; label: string; group: string } {
+  const i = c.input
+  if (isMcp(c.tool)) {
+    const [server, name] = mcpParts(c.tool)
+    return { kind: 'mcp', label: name, group: `mcp:${server}` }
+  }
+  const g = (kind: Kind, label: string) => ({ kind, label, group: kind })
+  switch (c.tool) {
+    case 'Read':
+      return g('files', base(field(i, 'file_path')))
+    case 'Glob':
+    case 'LS':
+      return g('files', field(i, 'pattern') || base(field(i, 'path')))
+    case 'Grep':
+      return g('search', clip(field(i, 'pattern')))
+    case 'WebSearch':
+      return g('search', clip(field(i, 'query'), 60))
+    case 'Bash':
+      return g('commands', clip(field(i, 'command')))
+    case 'WebFetch': {
+      const u = field(i, 'url')
+      return g('fetch', u.match(/^https?:\/\/([^/]+)/)?.[1] ?? clip(u))
+    }
+    case 'Edit':
+    case 'Write':
+    case 'NotebookEdit':
+      return g('edits', base(field(i, 'file_path') || field(i, 'notebook_path')))
+    case 'Agent':
+    case 'Task': {
+      const type = field(i, 'subagent_type') || 'agent'
+      return g('agents', `${type}: ${clip(field(i, 'description'), 50)}`)
+    }
+    default:
+      return g('other', c.tool)
+  }
+}
+
+// ---------- results ----------
+
+function diffCount(patch: unknown): string {
+  if (!Array.isArray(patch)) return ''
+  let add = 0
+  let del = 0
+  for (const h of patch) {
+    const lines = obj(h).lines
+    if (!Array.isArray(lines)) continue
+    for (const l of lines) {
+      if (typeof l !== 'string') continue
+      if (l.startsWith('+')) add++
+      else if (l.startsWith('-')) del++
+    }
+  }
+  return add || del ? `+${add} −${del}` : ''
+}
+
+// A few words on what the call came to; '' when there is nothing worth saying.
+function result(c: Call): string {
+  if (c.isRunning) return ''
+  if (c.isInterrupted) return 'interrupted'
+  const o = c.output
+  if (c.isErrored) {
+    const code = str(o).match(/Exit code (\d+)/)?.[1]
+    return code ? `exit ${code}` : 'failed'
+  }
+  switch (c.tool) {
+    case 'Bash': {
+      const out = `${field(o, 'stdout')}\n${field(o, 'stderr')}`
+      const tests = out.match(/(\d+)\s+(passed|passing|tests? passed)/i)
+      if (tests) {
+        const failed = out.match(/(\d+)\s+(failed|failing)/i)
+        return failed && failed[1] !== '0' ? `${tests[1]} passed, ${failed[1]} failed` : `${tests[1]} passed`
+      }
+      const lines = field(o, 'stdout').split('\n').filter(l => l.trim() !== '')
+      if (lines.length === 0) return obj(o).backgroundTaskId ? 'in background' : 'ok'
+      if (lines.length === 1 && lines[0]!.trim().length <= 24) return lines[0]!.trim()
+      return `${lines.length} lines`
+    }
+    case 'Read': {
+      const f = obj(obj(o).file)
+      const type = field(o, 'type')
+      if (type === 'text' && typeof f.numLines === 'number') return `${f.numLines} lines`
+      if (type === 'pdf' || type === 'parts') return 'pdf'
+      return type
+    }
+    case 'Edit':
+      return diffCount(obj(o).structuredPatch)
+    case 'Write': {
+      if (field(o, 'type') === 'create') return `new, ${field(o, 'content').split('\n').length} lines`
+      return diffCount(obj(o).structuredPatch)
+    }
+    case 'WebFetch': {
+      const code = obj(o).code
+      return typeof code === 'number' ? String(code) : ''
+    }
+    default:
+      return ''
+  }
+}
+
+// ---------- time ----------
+
+function fmt(ms: number): string {
+  if (ms < 0) ms = 0
+  const s = ms / 1000
+  if (s < 10) return `${s.toFixed(1)}s`
+  if (s < 60) return `${Math.round(s)}s`
+  return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`
+}
+
+function span(calls: ReadonlyArray<Call>, t: Record<string, Timing>, clock: number): string {
+  let s = Infinity
+  let e = 0
+  for (const c of calls) {
+    const x = c.tool_use_id ? t[c.tool_use_id] : undefined
+    if (!x) return ''
+    s = Math.min(s, x.s)
+    e = Math.max(e, x.e ?? clock)
+  }
+  return s === Infinity || e === 0 ? '' : fmt(e - s)
+}
+
+// ---------- summarizing a group ----------
+
+type Line = {
+  key: string
+  kind: Kind
+  title: string // "Ran 3 commands", "Used Gmail", "Running"
+  detail: string
+  running: boolean
+  failed: boolean
+  time: string
+}
+
+function summarize(calls: ReadonlyArray<Call>, t: Record<string, Timing>, clock: number): Line[] {
+  const order: string[] = []
+  const groups = new Map<string, { kind: Kind; calls: Call[]; labels: Map<string, { n: number; res: string }> }>()
+  for (const c of calls) {
+    const { kind, label, group } = classify(c)
+    let g = groups.get(group)
+    if (!g) {
+      g = { kind, calls: [], labels: new Map() }
+      groups.set(group, g)
+      order.push(group)
+    }
+    g.calls.push(c)
+    const l = g.labels.get(label) ?? { n: 0, res: '' }
+    l.n += 1
+    const r = result(c)
+    if (r) l.res = r
+    g.labels.set(label, l)
+  }
+  return order.map(key => {
+    const g = groups.get(key)!
+    const kind = g.kind
+    const n = g.calls.length
+    const live = g.calls.find(c => c.isRunning)
+    const failed = g.calls.some(c => c.isErrored || c.isInterrupted)
+    const time = span(g.calls, t, clock)
+    if (live) {
+      const { label } = classify(live)
+      const done = n - g.calls.filter(c => c.isRunning).length
+      const lt = live.tool_use_id ? t[live.tool_use_id] : undefined
+      return {
+        key, kind, failed, running: true,
+        title: kind === 'mcp' ? `${NOW.mcp} ${key.slice(4)}` : NOW[kind],
+        detail: label + (done > 0 ? ` · ${done} done` : ''),
+        time: lt ? fmt(clock - lt.s) : '',
+      }
+    }
+    const showResult = kind === 'commands' || kind === 'edits' || kind === 'fetch' || n === 1
+    const parts = [...g.labels.entries()].map(([label, l]) => {
+      const res = showResult || /failed|exit|interrupted/.test(l.res) ? l.res : ''
+      return `${label}${l.n > 1 ? ` ×${l.n}` : ''}${res ? ` → ${res}` : ''}`
+    })
+    const title =
+      kind === 'mcp' ? `${PAST.mcp} ${key.slice(4)}`
+      : kind === 'commands' && n === 1 ? PAST.commands
+      : `${PAST[kind]} ${n} ${NOUN[kind][n === 1 ? 0 : 1]}`
+    return { key, kind, title, failed, running: false, time, detail: parts.join(kind === 'commands' ? ' · ' : ', ') }
+  })
+}
+
+// ---------- turn bookkeeping (module variables: a reload just skips the current turn's line) ----------
+
+let turnStart = 0
+let cur: TurnSummary = { ms: 0, files: 0, searches: 0, commands: 0, edits: 0, other: 0, failed: 0 }
+let running = 0
+let tick: { cancel: () => void } | null = null
+
+function count(kind: Kind) {
+  if (kind === 'files') cur.files++
+  else if (kind === 'search') cur.searches++
+  else if (kind === 'commands') cur.commands++
+  else if (kind === 'edits') cur.edits++
+  else cur.other++
+}
+
+function plural(n: number, one: string, many: string) {
+  return `${n} ${n === 1 ? one : many}`
+}
+
+async function recordStep($: EngineInterface, tool: string, input: unknown, out: unknown) {
+  if (tool === 'TodoWrite') {
+    const todos = obj(input).todos
+    if (!Array.isArray(todos)) return
+    const list: Step[] = todos.map((t, i) => ({
+      id: `todo-${i}`,
+      subject: field(t, 'content'),
+      active: field(t, 'activeForm'),
+      status: STATUS(obj(t).status),
+    }))
+    await update($, steps, () => list)
+    return
+  }
+  if (tool === 'TaskCreate') {
+    const task = obj(obj(out).task)
+    const id = str(task.id)
+    if (!id) return
+    const step: Step = {
+      id,
+      subject: str(task.subject) || field(input, 'subject'),
+      active: field(input, 'activeForm'),
+      status: 'pending',
+    }
+    await update($, steps, list => [...list.filter(x => x.id !== id), step])
+    return
+  }
+  // TaskUpdate
+  const id = field(input, 'taskId')
+  const status = field(input, 'status')
+  await update($, steps, list =>
+    status === 'deleted'
+      ? list.filter(x => x.id !== id)
+      : list.map(x =>
+          x.id !== id ? x : {
+            ...x,
+            subject: field(input, 'subject') || x.subject,
+            active: field(input, 'activeForm') || x.active,
+            status: status ? STATUS(status) : x.status,
+          },
+        ),
+  )
+}
+
+export const register: Register = on => {
+  // ----- timing and counting every tool call -----
+  on('tool.call', async ($, e, next) => {
+    const id = e.tool_use_id
+    const main = !('agentId' in e && e.agentId)
+    if (main) count(classify({ tool: e.tool, input: e, isRunning: true, isErrored: false, isInterrupted: false }).kind)
+    if (!id) return next(e)
+
+    const s = await $.clock.now()
+    await update($, times, t => ({ ...t, [id]: { s } }))
+    running++
+    if (!tick) {
+      await update($, now, () => s)
+      tick = await $.clock.every(1000, async () => {
+        const n = await $.clock.now()
+        await update($, now, () => n)
+      })
+    }
+    try {
+      const r = await next(e)
+      if (main && ('deny' in r || r.isError)) cur.failed++
+      if (STEP_TOOLS.has(e.tool) && !('deny' in r) && !r.isError) await recordStep($, e.tool, e, r.result)
+      return r
+    } finally {
+      const end = await $.clock.now()
+      await update($, times, t => {
+        // keep the newest 300 entries
+        const entries = Object.entries({ ...t, [id]: { s, e: end } })
+        return Object.fromEntries(entries.slice(-300))
+      })
+      running = Math.max(0, running - 1)
+      if (running === 0 && tick) {
+        tick.cancel()
+        tick = null
+      }
+    }
+  }).catch(($, e, next) => next(e))
+
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      turnStart = await $.clock.now()
+      cur = { ms: 0, files: 0, searches: 0, commands: 0, edits: 0, other: 0, failed: 0 }
+      await update($, steps, list => (list.length && list.every(x => x.status === 'completed') ? [] : list))
+    }
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (!e.agentId && turnStart) {
+      const done: TurnSummary = { ...cur, ms: (await $.clock.now()) - turnStart }
+      await update($, turns, list => [...list, done].slice(-50))
+    }
+    return next(e)
+  })
+
+  // ----- a folded run of tool calls → one line per kind -----
+  on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.isExpanded || e.props.calls.length === 0) {
+      return next(e)
+    }
+    const anyRunning = e.props.calls.some(c => c.isRunning)
+    const t = await read($, times)
+    const clock = anyRunning ? await read($, now) : 0
+    const { Box, Text } = $.ui.resolve(e)
+    const lines = summarize(e.props.calls, t, clock)
+    return (
+      <Box flexDirection="column">
+        {lines.map(l => (
+          <Box key={l.key} flexDirection="row">
+            <Text color={l.running ? 'warning' : l.failed ? 'error' : 'success'}>● </Text>
+            <Text wrap="truncate-end">
+              <Text bold color={HUE[l.kind]}>{l.title}</Text>
+              {' '}
+              <Text dimColor>({l.detail})</Text>
+              {l.time ? <Text dimColor>{` ${l.time}`}</Text> : ''}
+            </Text>
+          </Box>
+        ))}
+      </Box>
+    )
+  })
+
+  // ----- a standalone row → one compact line -----
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const p = e.props
+    if (e.surface !== 'terminal' || p.isExpanded !== false || !(COMPACT_ROW.has(p.tool) || STEP_TOOLS.has(p.tool) || isMcp(p.tool))) {
+      return next(e)
+    }
+    if (STEP_TOOLS.has(p.tool)) {
+      const { Box, Text } = $.ui.resolve(e)
+      const i = obj(p.input)
+      const status = str(i.status)
+      const what =
+        p.tool === 'TodoWrite' ? `Planned ${Array.isArray(i.todos) ? i.todos.length : ''} steps`
+        : p.tool === 'TaskCreate' ? 'Added step'
+        : status === 'completed' ? 'Finished step'
+        : status === 'in_progress' ? 'Started step'
+        : status === 'deleted' ? 'Removed step'
+        : 'Updated step'
+      const subject = p.tool === 'TaskUpdate' ? str(i.subject) || `#${str(i.taskId)}` : str(i.subject)
+      return (
+        <Box flexDirection="row">
+          <Text color={p.isErrored ? 'error' : status === 'completed' ? 'success' : 'warning'}>● </Text>
+          <Text wrap="truncate-end">
+            <Text bold color="claude">{what}</Text>
+            {subject ? <Text dimColor>{` (${clip(subject, 60)})`}</Text> : ''}
+          </Text>
+        </Box>
+      )
+    }
+    const t = await read($, times)
+    const clock = p.isRunning ? await read($, now) : 0
+    const { Box, Text } = $.ui.resolve(e)
+    const c = classify(p)
+    const failed = p.isErrored || p.isInterrupted
+    const x = t[p.tool_use_id]
+    const time = x ? fmt((x.e ?? (clock || x.s)) - x.s) : ''
+    const res = result(p)
+    const title =
+      c.kind === 'mcp' ? `${p.isRunning ? NOW.mcp : PAST.mcp} ${c.group.slice(4)}`
+      : p.isRunning ? NOW[c.kind] : PAST[c.kind]
+    return (
+      <Box flexDirection="row">
+        <Text color={p.isRunning ? 'warning' : failed ? 'error' : 'success'}>● </Text>
+        <Text wrap="truncate-end">
+          <Text bold color={HUE[c.kind]}>{title}</Text>
+          {' '}
+          <Text dimColor>
+            ({c.label}{res ? ` → ${res}` : ''}){time ? ` ${time}` : ''}
+            {!p.isRunning && HIDE_RESULT.has(p.tool) ? ' (ctrl+o to expand)' : ''}
+          </Text>
+        </Text>
+      </Box>
+    )
+  })
+
+  // ----- hide the result under compact read/command/search/MCP rows (errors still show) -----
+  on('ui.render', { component: 'ToolResult' }, ($, e, next) => {
+    const p = e.props
+    if (e.surface !== 'terminal' || p.isExpanded !== false || p.isErrored || !(HIDE_RESULT.has(p.tool) || isMcp(p.tool))) {
+      return next(e)
+    }
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+
+  // ----- end of turn: "● Done in 12s · 3 files · 4 commands · 1 failed" -----
+  on('ui.render', { component: 'TurnDuration' }, async ($, e, next) => {
+    const p = e.props
+    if (e.surface !== 'terminal' || p.isExpanded || p.waitingFor) return next(e)
+    const list = await read($, turns)
+    let best: TurnSummary | undefined
+    for (const s of list) {
+      if (Math.abs(s.ms - p.durationMs) < 1500 && (!best || Math.abs(s.ms - p.durationMs) < Math.abs(best.ms - p.durationMs))) best = s
+    }
+    if (!best) return next(e)
+    const bits: string[] = []
+    if (best.files) bits.push(plural(best.files, 'file', 'files'))
+    if (best.searches) bits.push(plural(best.searches, 'search', 'searches'))
+    if (best.commands) bits.push(plural(best.commands, 'command', 'commands'))
+    if (best.edits) bits.push(plural(best.edits, 'edit', 'edits'))
+    if (best.other) bits.push(plural(best.other, 'other tool', 'other tools'))
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="row">
+        <Text color={best.failed ? 'warning' : 'success'}>● </Text>
+        <Text>
+          <Text bold>Done in {fmt(p.durationMs)}</Text>
+          <Text dimColor>
+            {bits.length ? ` · ${bits.join(' · ')}` : ''}
+            {best.failed ? ` · ${best.failed} failed` : ''}
+          </Text>
+        </Text>
+      </Box>
+    )
+  })
+
+  // ----- spinner says what it's doing -----
+  on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
+    if (e.props.message) return next(e)
+    const doing =
+      e.props.mode === 'tool-use' ? 'Running command'
+      : e.props.mode === 'thinking' ? 'Thinking'
+      : e.props.mode === 'tool-input' ? 'Preparing'
+      : e.props.word
+    const list = e.surface === 'terminal' ? await read($, steps) : []
+    if (list.length === 0) return next({ ...e, props: { ...e.props, word: doing } })
+
+    const done = list.filter(x => x.status === 'completed').length
+    const current = list.find(x => x.status === 'in_progress')
+    const word = `${done}/${list.length} steps · ${current?.active || doing}`
+    const line = await next({ ...e, props: { ...e.props, word } })
+
+    const MAX = 8
+    const firstOpen = Math.max(0, list.findIndex(x => x.status !== 'completed'))
+    const from = Math.min(firstOpen, Math.max(0, list.length - MAX))
+    const shown = list.slice(from, from + MAX)
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        {line}
+        {shown.map((x, i) => (
+          <Box key={x.id} flexDirection="row">
+            <Text dimColor>{i === 0 ? '  └ ' : '    '}</Text>
+            {x.status === 'in_progress' ? (
+              <Text color="warning" wrap="truncate-end">● {x.subject}</Text>
+            ) : x.status === 'completed' ? (
+              <Text dimColor strikethrough wrap="truncate-end">✓ {x.subject}</Text>
+            ) : (
+              <Text wrap="truncate-end">○ {x.subject}</Text>
+            )}
+          </Box>
+        ))}
+        {from > 0 || from + MAX < list.length ? (
+          <Text dimColor>{`    … ${list.length - shown.length} more`}</Text>
+        ) : (
+          ''
+        )}
+      </Box>
+    )
+  })
+}

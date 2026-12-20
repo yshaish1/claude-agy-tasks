@@ -1,0 +1,6 @@
+{
+  "name": "agy-tasks",
+  "description": "agy-style compact task lines for Claude Code",
+  "owner": { "name": "yshaish1" },
+  "plugins": [{ "name": "agy-tasks", "source": "./" }]
+}
