@@ -22,7 +22,10 @@ export type Attached = {
   docs: number
   audio: number
   bytes: number
+  names: string[]
 }
+
+export type Draft = { images: number; docs: number; files: number }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -32,6 +35,8 @@ declare module 'claude-code' {
       turns: TurnSummary[]
       steps: Step[]
       attached: Attached[]
+      draft: Draft
+      tagNames: Record<string, string>
     }
   }
 }

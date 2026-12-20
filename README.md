@@ -46,7 +46,8 @@ In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt 
 - **Live timers.** While a call runs, the line says *Running* / *Reading* / *Delegating* with a timer that updates every second.
 - **A step list under the spinner.** When Claude plans steps, the spinner shows `done/total steps · current step`, with `└ ● current`, `○ pending` and a crossed-out `✓ done` below.
 - **Turn summary.** The end-of-turn line counts what the turn did.
-- **Attachments under your prompt.** Paste or drop an image, PDF or file and your prompt gets one tidy line, `▸ 📎 1 image (111 KB)`, in place of the `[Image #1]` tags.
+- **Attachments, before and after you send.** In the prompt box, each `[Image #1]` tag is painted as a chip, ` 📎 1234567890123456...jpg [Image #1] `, and a `▸ 📎 2 images attached` line sits above the box. Once sent, your prompt gets one tidy line, `▸ 📎 2 images (166 KB)  photo.jpg · 1234567890123456...jpg`. Long file names are cut to 16 characters plus the extension.
+- **Same colors everywhere.** A fixed hex palette, so it looks the same in every Claude Code theme and terminal.
 - **Nothing is lost.** Press **ctrl+o** to see the full transcript, with every call's complete output. Errors are never hidden, and edit diffs stay visible.
 
 <p align="center">
@@ -72,7 +73,8 @@ Claude Code also draws its own task list under the spinner. Press **ctrl+t** to 
 Everything is in one file, [`hooks/register.tsx`](hooks/register.tsx):
 
 - `PAST` / `NOW`: the verbs (*Explored*, *Running*, …)
-- `HUE`: the color of each verb, as theme keys (`success`, `warning`, `claude`, `suggestion`, …)
+- `PAL`: the palette, as hex colors, so it looks the same in every theme and terminal
+- `HUE`: which palette color each verb uses
 - `HIDE_RESULT`: the tools whose output is folded away
 - `result()`: what each tool's result turns into
 

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Attached, Step, Timing, TurnSummary } from '../types'
+import type { Attached, Draft, Step, Timing, TurnSummary } from '../types'
 
 // ---------- state ----------
 
@@ -15,6 +15,68 @@ const attached = atom({ plugin: 'agy-tasks', key: 'attached' } as const, [] as A
 const TAG = /\[(?:Image|Pasted image|File|Document|PDF|Audio) #\d+\]/gi
 const promptKey = (text: string): string => text.replace(TAG, ' ').replace(/\s+/g, ' ').trim()
 const MENTION = /(?:^|\s)@[^\s]+/g
+const draft = atom({ plugin: 'agy-tasks', key: 'draft' } as const, { images: 0, docs: 0, files: 0 } as Draft)
+
+const tagNames = atom({ plugin: 'agy-tasks', key: 'tagNames' } as const, {} as Record<string, string>)
+
+// "123456789012345678901.jpg" → "1234567890123456...jpg"
+function shortName(name: string): string {
+  const base = name.split('/').pop() ?? name
+  const dot = base.lastIndexOf('.')
+  const stem = dot > 0 ? base.slice(0, dot) : base
+  const ext = dot > 0 ? base.slice(dot + 1) : ''
+  if (stem.length <= 16) return base
+  return `${stem.slice(0, 16)}...${ext}`
+}
+const tagNum = (tag: string): string => tag.match(/#(\d+)/)?.[1] ?? ''
+// File paths a drop pastes in: /a/b/c.png, '/a b/c.png', /a\ b/c.png
+const PATHS = /'(\/[^']+)'|"(\/[^"]+)"|((?:\/|~\/)(?:[^\s\\]|\\.)+)/g
+function pathsIn(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(PATHS)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1')
+    if (/\.[a-z0-9]{2,5}$/i.test(raw)) out.push(raw)
+  }
+  return out
+}
+
+// Count what a draft carries.
+function draftOf(text: string): Draft {
+  let images = 0
+  let docs = 0
+  for (const m of text.match(TAG) ?? []) {
+    if (/image/i.test(m)) images++
+    else docs++
+  }
+  return { images, docs, files: (text.match(MENTION) ?? []).length }
+}
+
+// Paint each [Image #N] tag in the prompt box as a filled chip: " 📎 [Image #6] ".
+type Chip = { start: number; end: number; color?: string; backgroundColor?: string; bold?: boolean; virtualText?: string }
+const CHIP_BG = '#22344a'
+function chips(text: string, names: Record<string, string> = {}): Chip[] {
+  const out: Chip[] = []
+  for (const m of text.matchAll(TAG)) {
+    const start = m.index ?? 0
+    const end = start + m[0].length
+    const name = names[tagNum(m[0])]
+    out.push({ start, end: start, virtualText: name ? ` 📎 ${shortName(name)} ` : ' 📎 ', color: '#6cb6ff', backgroundColor: CHIP_BG })
+    out.push({ start, end, color: '#6cb6ff', backgroundColor: CHIP_BG, bold: true })
+    out.push({ start: end, end, virtualText: ' ', backgroundColor: CHIP_BG })
+  }
+  return out
+}
+
+// A paste lands in the box a moment after the hook hears it: paint once it reads back, retrying briefly.
+async function paintBox($: EngineInterface, tries = 6) {
+  for (let i = 0; i < tries; i++) {
+    const box = await $.prompt.read()
+    const mine = chips(box.text, await read($, tagNames))
+    const r = await $.prompt.paint({ text: box.text, decorations: mine })
+    if (r.isPainted) return
+    await $.clock.sleep(40)
+  }
+}
 
 function size(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -54,9 +116,22 @@ const NOUN: Record<Kind, [string, string]> = {
   mcp: ['call', 'calls'], other: ['tool', 'tools'],
 }
 // The verb's color, by kind.
+// One fixed palette, so every theme and terminal shows the same colors.
+const PAL = {
+  green: '#4ec97a',  // done dot, "Ran"
+  gold: '#d7ba7d',   // "Explored", current step
+  orange: '#e8a23d', // running dot
+  red: '#f14c4c',    // failed dot
+  coral: '#d97757',  // "Edited", steps line
+  blue: '#6cb6ff',   // "Used", "Fetched"
+  purple: '#9d8cff', // your prompt, "Delegated"
+  text: '#e6e6e6',   // counts, pending steps
+  dim: '#8b8b8b',    // details, timings, done steps
+} as const
+
 const HUE: Record<Kind, string> = {
-  files: 'warning', search: 'warning', commands: 'success', fetch: 'suggestion',
-  edits: 'claude', agents: 'permission', mcp: 'suggestion', other: 'suggestion',
+  files: PAL.gold, search: PAL.gold, commands: PAL.green, fetch: PAL.blue,
+  edits: PAL.coral, agents: PAL.purple, mcp: PAL.blue, other: PAL.blue,
 }
 
 // Rows drawn as one compact line; their result block is hidden (errors still show).
@@ -333,8 +408,60 @@ async function recordStep($: EngineInterface, tool: string, input: unknown, out:
 }
 
 export const register: Register = on => {
+  // ----- in the prompt box, before sending: tags painted as 📎 chips, a count above the box -----
+  on('prompt.edit', async ($, e, next) => {
+    const r = await next(e)
+    const before = new Set((e.text.match(TAG) ?? []).map(tagNum))
+    const added = (r.text.match(TAG) ?? []).map(tagNum).filter(n => !before.has(n))
+    const dropped = pathsIn(e.inputText)
+    let names = await read($, tagNames)
+    if (added.length > 0 && dropped.length > 0) {
+      const learned: Record<string, string> = {}
+      added.forEach((n, i) => {
+        const path = dropped[i]
+        if (path) learned[n] = path.split('/').pop() ?? path
+      })
+      names = { ...names, ...learned }
+      await update($, tagNames, all => Object.fromEntries(Object.entries({ ...all, ...learned }).slice(-100)))
+    }
+    const d = draftOf(r.text)
+    const was = await read($, draft)
+    if (d.images !== was.images || d.docs !== was.docs || d.files !== was.files) await update($, draft, () => d)
+    // One coat only: drop what an earlier paint() left (it outlives edits while this hook exists),
+    // then hand the chips back with this edit's own answer.
+    await $.prompt.paint({ decorations: [] })
+    const mine = chips(r.text, names)
+    return mine.length ? { ...r, decorations: [...(r.decorations ?? []), ...mine] } : r
+  }).catch(($, e, next) => next(e))
+
+  on('prompt.change', async ($, e, next) => {
+    const r = await next(e)
+    await update($, draft, () => draftOf(e.text))
+    if ((e.text.match(TAG) ?? []).length > 0) $.clock.after(30, () => paintBox($))
+    return r
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'terminal') return next(e)
+    const d = await read($, draft)
+    if (d.images + d.docs + d.files === 0) return next(e)
+    const parts: string[] = []
+    if (d.images) parts.push(plural(d.images, 'image', 'images'))
+    if (d.docs) parts.push(plural(d.docs, 'document', 'documents'))
+    if (d.files) parts.push(plural(d.files, 'file', 'files'))
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="row">
+        <Text color={PAL.dim}>{'  ▸ '}</Text>
+        <Text color={PAL.text}>📎 {parts.join(' · ')}</Text>
+        <Text color={PAL.dim}>{'  attached'}</Text>
+      </Box>
+    )
+  })
+
   // ----- remember what each prompt carried (images, documents, audio) -----
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'composer') await update($, draft, () => ({ images: 0, docs: 0, files: 0 }))
     const list = e.attachments ?? []
     if (list.length > 0 && e.origin.kind === 'composer') {
       let bytes = 0
@@ -343,7 +470,14 @@ export const register: Register = on => {
         const m = await $.prompt.media({ id: a.id })
         if (typeof m.size === 'number') bytes += m.size
       }
+      const known = await read($, tagNames)
+      const tagsInText = (e.text.match(TAG) ?? []).map(tagNum)
+      const names = list
+        .map((a, i) => a.filename || known[tagsInText[i] ?? ''] || '')
+        .filter(Boolean)
+        .map(shortName)
       const rec: Attached = {
+        names,
         key: promptKey(e.text),
         images: list.filter(a => a.type === 'image').length,
         docs: list.filter(a => a.type === 'document').length,
@@ -358,7 +492,8 @@ export const register: Register = on => {
   // ----- under the prompt: "▸ 📎 1 image (111 KB) · 2 files" -----
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     const p = e.props
-    if (e.surface !== 'terminal' || p.origin.kind !== 'composer') return next(e)
+    if (e.surface !== 'terminal') return next(e)
+    if (p.origin.kind !== 'composer') return next(e)
     const key = promptKey(p.text)
     const all = await read($, attached)
     let rec: Attached | undefined
@@ -368,7 +503,15 @@ export const register: Register = on => {
     const images = rec ? rec.images : tags
     const docs = rec ? rec.docs : 0
     const audio = rec ? rec.audio : 0
-    if (images + docs + audio + files === 0) return next(e)
+    const shown = p.text.replace(TAG, '').replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim() || p.text
+    const { Box, Text } = $.ui.resolve(e)
+    const prompt = (
+      <Box flexDirection="row">
+        <Text bold color={PAL.purple}>{'> '}</Text>
+        <Text bold color={PAL.purple}>{shown}</Text>
+      </Box>
+    )
+    if (images + docs + audio + files === 0) return prompt
 
     const parts: string[] = []
     if (images) parts.push(plural(images, 'image', 'images'))
@@ -377,15 +520,15 @@ export const register: Register = on => {
     const media = parts.join(', ') + (rec && rec.bytes ? ` (${size(rec.bytes)})` : '')
     const label = [media, files ? plural(files, 'file', 'files') : ''].filter(Boolean).join(' · ')
 
-    const stripped = p.text.replace(TAG, '').replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim()
-    const row = await next(stripped && stripped !== p.text ? { ...e, props: { ...p, text: stripped } } : e)
-    const { Box, Text } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
-        {row}
+        {prompt}
         <Box flexDirection="row">
-          <Text dimColor>{'  ▸ '}</Text>
-          <Text>📎 {label}</Text>
+          <Text color={PAL.dim}>{'  ▸ '}</Text>
+          <Text color={PAL.text} wrap="truncate-end">
+            📎 {label}
+            {rec && rec.names && rec.names.length ? <Text color={PAL.blue}>{`  ${rec.names.join(' · ')}`}</Text> : ''}
+          </Text>
         </Box>
       </Box>
     )
@@ -459,12 +602,12 @@ export const register: Register = on => {
       <Box flexDirection="column">
         {lines.map(l => (
           <Box key={l.key} flexDirection="row">
-            <Text color={l.running ? 'warning' : l.failed ? 'error' : 'success'}>● </Text>
-            <Text wrap="truncate-end">
+            <Text color={l.running ? PAL.orange : l.failed ? PAL.red : PAL.green}>● </Text>
+            <Text color={PAL.text} wrap="truncate-end">
               <Text bold color={HUE[l.kind]}>{l.title}</Text>
               {' '}
-              <Text dimColor>({l.detail})</Text>
-              {l.time ? <Text dimColor>{` ${l.time}`}</Text> : ''}
+              <Text color={PAL.dim}>({l.detail})</Text>
+              {l.time ? <Text color={PAL.dim}>{` ${l.time}`}</Text> : ''}
             </Text>
           </Box>
         ))}
@@ -492,10 +635,10 @@ export const register: Register = on => {
       const subject = p.tool === 'TaskUpdate' ? str(i.subject) || `#${str(i.taskId)}` : str(i.subject)
       return (
         <Box flexDirection="row">
-          <Text color={p.isErrored ? 'error' : status === 'completed' ? 'success' : 'warning'}>● </Text>
+          <Text color={p.isErrored ? PAL.red : status === 'completed' ? PAL.green : PAL.orange}>● </Text>
           <Text wrap="truncate-end">
-            <Text bold color="claude">{what}</Text>
-            {subject ? <Text dimColor>{` (${clip(subject, 60)})`}</Text> : ''}
+            <Text bold color={PAL.coral}>{what}</Text>
+            {subject ? <Text color={PAL.dim}>{` (${clip(subject, 60)})`}</Text> : ''}
           </Text>
         </Box>
       )
@@ -513,11 +656,11 @@ export const register: Register = on => {
       : p.isRunning ? NOW[c.kind] : PAST[c.kind]
     return (
       <Box flexDirection="row">
-        <Text color={p.isRunning ? 'warning' : failed ? 'error' : 'success'}>● </Text>
+        <Text color={p.isRunning ? PAL.orange : failed ? PAL.red : PAL.green}>● </Text>
         <Text wrap="truncate-end">
           <Text bold color={HUE[c.kind]}>{title}</Text>
           {' '}
-          <Text dimColor>
+          <Text color={PAL.dim}>
             ({c.label}{res ? ` → ${res}` : ''}){time ? ` ${time}` : ''}
             {!p.isRunning && HIDE_RESULT.has(p.tool) ? ' (ctrl+o to expand)' : ''}
           </Text>
@@ -555,10 +698,10 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     return (
       <Box flexDirection="row">
-        <Text color={best.failed ? 'warning' : 'success'}>● </Text>
+        <Text color={best.failed ? PAL.orange : PAL.green}>● </Text>
         <Text>
-          <Text bold>Done in {fmt(p.durationMs)}</Text>
-          <Text dimColor>
+          <Text bold color={PAL.text}>Done in {fmt(p.durationMs)}</Text>
+          <Text color={PAL.dim}>
             {bits.length ? ` · ${bits.join(' · ')}` : ''}
             {best.failed ? ` · ${best.failed} failed` : ''}
           </Text>
@@ -593,18 +736,18 @@ export const register: Register = on => {
         {line}
         {shown.map((x, i) => (
           <Box key={x.id} flexDirection="row">
-            <Text dimColor>{i === 0 ? '  └ ' : '    '}</Text>
+            <Text color={PAL.dim}>{i === 0 ? '  └ ' : '    '}</Text>
             {x.status === 'in_progress' ? (
-              <Text color="warning" wrap="truncate-end">● {x.subject}</Text>
+              <Text color={PAL.gold} wrap="truncate-end">● {x.subject}</Text>
             ) : x.status === 'completed' ? (
-              <Text dimColor strikethrough wrap="truncate-end">✓ {x.subject}</Text>
+              <Text color={PAL.dim} strikethrough wrap="truncate-end">✓ {x.subject}</Text>
             ) : (
-              <Text wrap="truncate-end">○ {x.subject}</Text>
+              <Text color={PAL.text} wrap="truncate-end">○ {x.subject}</Text>
             )}
           </Box>
         ))}
         {from > 0 || from + MAX < list.length ? (
-          <Text dimColor>{`    … ${list.length - shown.length} more`}</Text>
+          <Text color={PAL.dim}>{`    … ${list.length - shown.length} more`}</Text>
         ) : (
           ''
         )}
