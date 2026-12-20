@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Step, Timing, TurnSummary } from '../types'
+import type { Attached, Step, Timing, TurnSummary } from '../types'
 
 // ---------- state ----------
 
@@ -9,6 +9,18 @@ const times = atom({ plugin: 'agy-tasks', key: 'times' } as const, {} as Record<
 const now = atom({ plugin: 'agy-tasks', key: 'now' } as const, 0)
 const turns = atom({ plugin: 'agy-tasks', key: 'turns' } as const, [] as TurnSummary[])
 const steps = atom({ plugin: 'agy-tasks', key: 'steps' } as const, [] as Step[])
+const attached = atom({ plugin: 'agy-tasks', key: 'attached' } as const, [] as Attached[])
+
+// "[Image #3]" style tags the prompt box puts in the text for pasted items.
+const TAG = /\[(?:Image|Pasted image|File|Document|PDF|Audio) #\d+\]/gi
+const promptKey = (text: string): string => text.replace(TAG, ' ').replace(/\s+/g, ' ').trim()
+const MENTION = /(?:^|\s)@[^\s]+/g
+
+function size(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
 
 const STEP_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite'])
 const STATUS = (v: unknown): Step['status'] =>
@@ -321,6 +333,64 @@ async function recordStep($: EngineInterface, tool: string, input: unknown, out:
 }
 
 export const register: Register = on => {
+  // ----- remember what each prompt carried (images, documents, audio) -----
+  on('prompt.submit', async ($, e, next) => {
+    const list = e.attachments ?? []
+    if (list.length > 0 && e.origin.kind === 'composer') {
+      let bytes = 0
+      for (const a of list) {
+        if (!a.id) continue
+        const m = await $.prompt.media({ id: a.id })
+        if (typeof m.size === 'number') bytes += m.size
+      }
+      const rec: Attached = {
+        key: promptKey(e.text),
+        images: list.filter(a => a.type === 'image').length,
+        docs: list.filter(a => a.type === 'document').length,
+        audio: list.filter(a => a.type === 'audio').length,
+        bytes,
+      }
+      await update($, attached, all => [...all, rec].slice(-50))
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // ----- under the prompt: "▸ 📎 1 image (111 KB) · 2 files" -----
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    const p = e.props
+    if (e.surface !== 'terminal' || p.origin.kind !== 'composer') return next(e)
+    const key = promptKey(p.text)
+    const all = await read($, attached)
+    let rec: Attached | undefined
+    for (let i = all.length - 1; i >= 0; i--) if (all[i]!.key === key) { rec = all[i]; break }
+    const tags = (p.text.match(TAG) ?? []).length
+    const files = (p.text.match(MENTION) ?? []).length
+    const images = rec ? rec.images : tags
+    const docs = rec ? rec.docs : 0
+    const audio = rec ? rec.audio : 0
+    if (images + docs + audio + files === 0) return next(e)
+
+    const parts: string[] = []
+    if (images) parts.push(plural(images, 'image', 'images'))
+    if (docs) parts.push(plural(docs, 'document', 'documents'))
+    if (audio) parts.push(plural(audio, 'audio clip', 'audio clips'))
+    const media = parts.join(', ') + (rec && rec.bytes ? ` (${size(rec.bytes)})` : '')
+    const label = [media, files ? plural(files, 'file', 'files') : ''].filter(Boolean).join(' · ')
+
+    const stripped = p.text.replace(TAG, '').replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim()
+    const row = await next(stripped && stripped !== p.text ? { ...e, props: { ...p, text: stripped } } : e)
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        {row}
+        <Box flexDirection="row">
+          <Text dimColor>{'  ▸ '}</Text>
+          <Text>📎 {label}</Text>
+        </Box>
+      </Box>
+    )
+  })
+
   // ----- timing and counting every tool call -----
   on('tool.call', async ($, e, next) => {
     const id = e.tool_use_id

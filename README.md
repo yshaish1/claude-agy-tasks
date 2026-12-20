@@ -37,6 +37,7 @@ In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt 
 | `Read 3 files, ran 2 shell commands (ctrl+o to expand)` | `● Explored 3 files (SKILL.md, board.py, export.py)`<br>`● Ran 2 commands (npm test → 42 passed · ls → 12 lines) 3.4s` |
 | A multi-line Bash block with its output | `● Ran (git status -s → 3 lines) 0.2s (ctrl+o to expand)` |
 | `Sauteing… (12s)` | `1/3 steps · Building the bundle…` with the step list under it |
+| `> fix this [Image #1]` | `> fix this`<br>`  ▸ 📎 1 image (111 KB)` |
 | `Baked for 1m 4s` | `● Done in 1m 4s · 4 files · 3 commands · 2 edits · 1 failed` |
 
 - **One line per kind of work.** Reads and listings are *Explored*, shell commands are *Ran*, fetches are *Fetched*, edits are *Edited*, subagents are *Delegated*, and MCP tools are grouped by service (*Used Gmail*, *Used Drive*).
@@ -45,6 +46,7 @@ In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt 
 - **Live timers.** While a call runs, the line says *Running* / *Reading* / *Delegating* with a timer that updates every second.
 - **A step list under the spinner.** When Claude plans steps, the spinner shows `done/total steps · current step`, with `└ ● current`, `○ pending` and a crossed-out `✓ done` below.
 - **Turn summary.** The end-of-turn line counts what the turn did.
+- **Attachments under your prompt.** Paste or drop an image, PDF or file and your prompt gets one tidy line, `▸ 📎 1 image (111 KB)`, in place of the `[Image #1]` tags.
 - **Nothing is lost.** Press **ctrl+o** to see the full transcript, with every call's complete output. Errors are never hidden, and edit diffs stay visible.
 
 <p align="center">

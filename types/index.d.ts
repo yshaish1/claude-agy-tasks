@@ -16,6 +16,14 @@ export type Step = {
   status: 'pending' | 'in_progress' | 'completed'
 }
 
+export type Attached = {
+  key: string
+  images: number
+  docs: number
+  audio: number
+  bytes: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'agy-tasks': {
@@ -23,6 +31,7 @@ declare module 'claude-code' {
       now: number
       turns: TurnSummary[]
       steps: Step[]
+      attached: Attached[]
     }
   }
 }
