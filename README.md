@@ -1,10 +1,10 @@
 # agy-tasks
 
 **Compact, agy-style task lines for [Claude Code](https://claude.com/claude-code).**
-Every tool call becomes one short line with a colored dot: what Claude explored, what it ran and what came of it. You also get live timers, a step list under the spinner, and a one-line summary when the turn ends.
+Every tool call becomes one short line with a colored dot: what Claude explored, what it ran and what came of it. You also get live timers, step progress on the spinner, and a one-line summary when the turn ends.
 
 <p align="center">
-  <img src="assets/working.svg" alt="agy-tasks while Claude works: compact Explored / Ran / Edited lines, a live Running timer and a step list under the spinner" width="760">
+  <img src="assets/working.svg" alt="agy-tasks while Claude works: compact Explored / Ran / Edited lines, a live Running timer and step progress on the spinner" width="760">
 </p>
 
 ## Install
@@ -36,7 +36,7 @@ In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt 
 | --- | --- |
 | `Read 3 files, ran 2 shell commands (ctrl+o to expand)` | `● Explored 3 files (SKILL.md, board.py, export.py)`<br>`● Ran 2 commands (npm test → 42 passed · ls → 12 lines) 3.4s` |
 | A multi-line Bash block with its output | `● Ran (git status -s → 3 lines) 0.2s (ctrl+o to expand)` |
-| `Sauteing… (12s)` | `1/3 steps · Building the bundle…` with the step list under it |
+| `Sauteing… (12s)` | `1/3 steps · Building the bundle…` |
 | `> fix this [Image #1]` | `> fix this`<br>`  ▸ 📎 1 image (111 KB)` |
 | `Baked for 1m 4s` | `● Done in 1m 4s · 4 files · 3 commands · 2 edits · 1 failed` |
 
@@ -44,7 +44,7 @@ In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt 
 - **Results inline.** Commands show test counts (`42 passed, 1 failed`), a short one-line output, `exit 1` or a line count. Reads show line counts, edits show `+added −removed` lines, and fetches show the HTTP status.
 - **The dot tells you the state.** 🟠 running, 🔴 something failed, 🟢 done.
 - **Live timers.** While a call runs, the line says *Running* / *Reading* / *Delegating* with a timer that updates every second.
-- **A step list under the spinner.** When Claude plans steps, the spinner shows `done/total steps · current step`, with `└ ● current`, `○ pending` and a crossed-out `✓ done` below.
+- **Step progress on the spinner.** When Claude plans steps, the spinner shows `done/total steps · current step`. The step list itself is Claude Code's own, right under it, so there is only one list.
 - **Turn summary.** The end-of-turn line counts what the turn did.
 - **Each prompt stands apart.** Your prompt is drawn in bold purple, with a blank line and a faint rule above it (as wide as the terminal, up to 120 columns), so each turn starts clearly where the last one ended.
 - **Attachments, before and after you send.** In the prompt box, each `[Image #1]` tag is painted as a chip, ` 📎 1234567890123456...jpg [Image #1] `, and a `▸ 📎 2 images attached` line sits above the box. Once sent, your prompt gets one tidy line, `▸ 📎 2 images (166 KB)  photo.jpg · 1234567890123456...jpg`. Long file names are cut to 16 characters plus the extension.
@@ -55,9 +55,9 @@ In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt 
   <img src="assets/done.svg" alt="agy-tasks at the end of a turn: a Done in 1m 4s summary line" width="760">
 </p>
 
-## Turn on the step list
+## Turn on step progress
 
-The step list is built from Claude Code's task tools (`TaskCreate` / `TaskUpdate`, or `TodoWrite`). If your Claude Code doesn't offer them, add this to `~/.claude/settings.json` and start a new session:
+Step progress is built from Claude Code's task tools (`TaskCreate` / `TaskUpdate`, or `TodoWrite`). If your Claude Code doesn't offer them, add this to `~/.claude/settings.json` and start a new session:
 
 ```json
 {
@@ -66,8 +66,6 @@ The step list is built from Claude Code's task tools (`TaskCreate` / `TaskUpdate
   }
 }
 ```
-
-Claude Code also draws its own task list under the spinner. Press **ctrl+t** to hide it, so only the agy-style list shows.
 
 ## Customize
 

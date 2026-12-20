@@ -719,46 +719,19 @@ export const register: Register = on => {
 
   // ----- spinner says what it's doing -----
   on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
-    if (e.props.message) return next(e)
+    const list = e.surface === 'terminal' ? await read($, steps) : []
+    const current = list.find(x => x.status === 'in_progress')
+    // the engine draws the in-progress task over `word`, so the count goes in `message`
+    const isTask = !!current && (e.props.message === current.active || e.props.message === current.subject)
+    if (e.props.message && !isTask) return next(e)
     const doing =
       e.props.mode === 'tool-use' ? 'Running command'
       : e.props.mode === 'thinking' ? 'Thinking'
       : e.props.mode === 'tool-input' ? 'Preparing'
       : e.props.word
-    const list = e.surface === 'terminal' ? await read($, steps) : []
     if (list.length === 0) return next({ ...e, props: { ...e.props, word: doing } })
-
     const done = list.filter(x => x.status === 'completed').length
-    const current = list.find(x => x.status === 'in_progress')
-    const word = `${done}/${list.length} steps · ${current?.active || doing}`
-    const line = await next({ ...e, props: { ...e.props, word } })
-
-    const MAX = 8
-    const firstOpen = Math.max(0, list.findIndex(x => x.status !== 'completed'))
-    const from = Math.min(firstOpen, Math.max(0, list.length - MAX))
-    const shown = list.slice(from, from + MAX)
-    const { Box, Text } = $.ui.resolve(e)
-    return (
-      <Box flexDirection="column">
-        {line}
-        {shown.map((x, i) => (
-          <Box key={x.id} flexDirection="row">
-            <Text color={PAL.dim}>{i === 0 ? '  └ ' : '    '}</Text>
-            {x.status === 'in_progress' ? (
-              <Text color={PAL.gold} wrap="truncate-end">● {x.subject}</Text>
-            ) : x.status === 'completed' ? (
-              <Text color={PAL.dim} strikethrough wrap="truncate-end">✓ {x.subject}</Text>
-            ) : (
-              <Text color={PAL.text} wrap="truncate-end">○ {x.subject}</Text>
-            )}
-          </Box>
-        ))}
-        {from > 0 || from + MAX < list.length ? (
-          <Text color={PAL.dim}>{`    … ${list.length - shown.length} more`}</Text>
-        ) : (
-          ''
-        )}
-      </Box>
-    )
+    const text = `${done}/${list.length} steps · ${e.props.message || current?.active || current?.subject || doing}`
+    return next({ ...e, props: { ...e.props, message: text } })
   })
 }

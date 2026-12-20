@@ -1,6 +1,6 @@
 {
   "name": "agy-tasks",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Compact agy-style task lines for Claude Code: ● Explored 3 files (…), ● Ran 2 commands (…), live timers, a step list under the spinner and a turn summary.",
   "author": { "name": "yshaish1" },
   "homepage": "https://github.com/yshaish1/claude-agy-tasks",
