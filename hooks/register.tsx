@@ -127,6 +127,7 @@ const PAL = {
   purple: '#9d8cff', // your prompt, "Delegated"
   text: '#e6e6e6',   // counts, pending steps
   dim: '#8b8b8b',    // details, timings, done steps
+  rule: '#3a3b44',   // the line above each of your prompts
 } as const
 
 const HUE: Record<Kind, string> = {
@@ -505,10 +506,16 @@ export const register: Register = on => {
     const audio = rec ? rec.audio : 0
     const shown = p.text.replace(TAG, '').replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').trim() || p.text
     const { Box, Text } = $.ui.resolve(e)
+    // A blank line and a faint rule set each new prompt apart from the turn before it.
+    const width = Math.max(10, Math.min(120, (e.viewport?.columns ?? 80) - 2))
     const prompt = (
-      <Box flexDirection="row">
-        <Text bold color={PAL.purple}>{'> '}</Text>
-        <Text bold color={PAL.purple}>{shown}</Text>
+      <Box flexDirection="column">
+        <Text>{' '}</Text>
+        <Text color={PAL.rule}>{'─'.repeat(width)}</Text>
+        <Box flexDirection="row">
+          <Text bold color={PAL.purple}>{'> '}</Text>
+          <Text bold color={PAL.purple}>{shown}</Text>
+        </Box>
       </Box>
     )
     if (images + docs + audio + files === 0) return prompt
