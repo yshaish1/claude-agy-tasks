@@ -1,5 +1,9 @@
 # agy-tasks
 
+> **This project moved to [Plumrow](https://github.com/yshaish1/plumrow)**, which has these task lines plus a status line and a theme in one plugin. This repo is archived and gets no more updates.
+>
+> To switch, run `claude plugin uninstall agy-tasks@agy-tasks`, then in Claude Code: `/plugin install plumrow --marketplace yshaish1/plumrow`
+
 **Compact, agy-style task lines for [Claude Code](https://claude.com/claude-code).**
 Every tool call becomes one short line with a colored dot: what Claude explored, what it ran and what came of it. You also get live timers, step progress on the spinner, and a one-line summary when the turn ends.
 
